@@ -33,29 +33,41 @@ from .sources import source_by_id
 from .webutil import html_to_blocks
 
 # 关注的产品 → 命中关键词。用于把泛 AI 新闻筛成「和这些产品相关」。
+# 覆盖国内外主流 AI 产品，这样日报每天都有真实内容，而不是只盯几个冷清的源。
 PRODUCTS: dict[str, tuple[str, ...]] = {
+    "OpenAI / GPT": ("openai", "gpt", "chatgpt", "gpt-6", "gpt-5"),
+    "Anthropic / Claude": ("anthropic", "claude"),
+    "Google / Gemini": ("gemini", "deepmind", "google ai"),
     "DeepSeek": ("deepseek", "深度求索", "deepinfer"),
-    "豆包 Doubao": ("豆包", "doubao", "seedream", "seedance", "seed-audio", "火山引擎"),
     "通义千问 Qwen": ("qwen", "通义", "千问", "qoder"),
+    "豆包 Doubao": ("豆包", "doubao", "seedream", "seedance", "火山引擎"),
     "文心 ERNIE": ("文心", "ernie", "百度智能云", "千帆"),
-    "阿里云": ("阿里云", "百炼"),
 }
 
-# 科技媒体 RSS。量子位实测可靠；机器之心 rss 返回的是网页不是真 RSS，故不列。
+# 科技媒体 RSS。都是实测有近期内容的源；机器之心/36氪的 rss 返回空或非真 RSS，故不列。
 ARTICLE_FEEDS = (
     ("量子位", "https://www.qbitai.com/feed"),
+    ("新智元", "https://www.aiera.com.cn/feed"),
+    ("InfoQ", "https://www.infoq.cn/feed"),
+    ("IT之家", "https://www.ithome.com/rss/"),
 )
+
+# 只保留最近 N 天的内容：避免把厂商新闻页的历史旧闻当「今日动态」搬进来
+RECENT_DAYS = 7
 
 # 每个源最多抓多少篇、每篇正文取多少字，控制总量与耗时
 MAX_ITEMS_PER_FEED = 20
 MAX_ARTICLE_BODY = 1200
 MAX_ARTICLES_TO_FETCH_BODY = 5
 
-# HN 搜索参数
-HN_LOOKBACK_DAYS = 10
-HN_MIN_POINTS = 1
-HN_MAX_STORIES_PER_PRODUCT = 3
-HN_MAX_COMMENTS = 4
+# HN：按产品搜「讨论帖」，再取该帖内的评论。链接指向完整讨论串，而非单条评论。
+HN_MIN_COMMENTS = 3          # 讨论帖至少这么多条评论才收录
+HN_MAX_STORIES_PER_PRODUCT = 2
+HN_MAX_COMMENTS = 3          # 每个帖最多展示几条评论
+
+# V2EX：中文社区，按关键词筛 AI 相关热帖，取回复当评价
+V2EX_MAX_TOPICS = 3
+V2EX_MAX_REPLIES = 3
 
 
 def _clean(text: str, limit: int = 0) -> str:
@@ -91,8 +103,19 @@ def match_products(text: str) -> list[str]:
     return hits
 
 
+def _is_recent(date_str: str, days: int = RECENT_DAYS) -> bool:
+    """日期是否在最近 days 天内。解析失败就当不新鲜（宁可少报旧闻）。"""
+    if not date_str:
+        return False
+    try:
+        parsed = datetime.strptime(date_str[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return (datetime.now(timezone.utc).date() - parsed).days <= days
+
+
 def collect_product_news(client: httpx.Client) -> list[dict]:
-    """产品官方动态（如火山引擎新闻页）。条目自带标题+日期+分类。"""
+    """产品官方动态（如火山引擎新闻页）。条目自带标题+日期+分类，只留近期。"""
     items: list[dict] = []
     source = source_by_id("doubao-news")
     if source is None:
@@ -105,6 +128,9 @@ def collect_product_news(client: httpx.Client) -> list[dict]:
     except Exception:
         return items
     for entry in extract_news_items(blocks):
+        # 只保留近期：厂商新闻页常年挂着历史条目，不过滤就会把旧闻当今日动态
+        if not _is_recent(entry["date"]):
+            continue
         items.append(
             {
                 "kind": "官方动态",
@@ -137,9 +163,6 @@ def collect_articles(client: httpx.Client) -> list[dict]:
             summary = _clean(entry.get("summary") or "")
             if not title:
                 continue
-            products = match_products(title + " " + summary)
-            if not products:
-                continue
             published = entry.get("published") or entry.get("updated") or ""
             date = ""
             if published:
@@ -147,6 +170,12 @@ def collect_articles(client: httpx.Client) -> list[dict]:
                     date = datetime(*entry.get("published_parsed")[:3]).strftime("%Y-%m-%d")
                 except (TypeError, ValueError):
                     date = published[:10]
+            # 只保留近期文章：RSS 里也会夹带旧文，按发布时间过滤
+            if not _is_recent(date):
+                continue
+            products = match_products(title + " " + summary)
+            if not products:
+                continue
             articles.append(
                 {
                     "kind": "媒体文章",
@@ -178,27 +207,27 @@ def _fetch_article_body(client: httpx.Client, url: str) -> str:
 
 
 def collect_hn_reactions(client: httpx.Client) -> list[dict]:
-    """Hacker News 上关于各产品的近期真实评论。
+    """Hacker News 上各产品的近期讨论帖及帖内评论。
 
-    为什么直接搜评论、而不是「搜帖子再取评论」：
-    实测近期关于这些产品的「帖子」往往 0 评论（太新，还没人讨论），
-    但站内「评论」里散落着大量真实评价——有人说 Deepseek Flash「便宜好用」、
-    有人说 Qwen 本地跑「很惊艳」。直接搜评论才能把这些真实原话捞出来，
-    这才是用户要的「网友评价」。豆包等中文产品在英文社区讨论少，命中 0 属正常。
+    做法：按产品搜「讨论帖」（tags=story），只收标题真的含该产品、且有足够评论的帖，
+    链接指向**完整讨论串**（item?id=story_id），再把帖内评论抓出来当「网友评价」。
+
+    为什么不再直接搜评论：之前拿评论 id 当链接，点开是「单条评论+回复框」那页，
+    不是完整讨论；而且评论散落在无关的帖子里，标题对不上。搜讨论帖能同时解决这两个问题。
     """
-    cutoff = int(time.time()) - HN_LOOKBACK_DAYS * 86400
+    cutoff = int(time.time()) - RECENT_DAYS * 86400
     results: list[dict] = []
-    seen_texts: set[str] = set()
+    seen_stories: set[str] = set()
     for product, keywords in PRODUCTS.items():
         query = keywords[0]
         try:
             response = client.get(
-                "https://hn.algolia.com/api/v1/search",
+                "https://hn.algolia.com/api/v1/search_by_date",
                 params={
                     "query": query,
-                    "tags": "comment",
-                    "numericFilters": f"created_at_i>{cutoff}",
-                    "hitsPerPage": HN_MAX_COMMENTS * 2,
+                    "tags": "story",
+                    "numericFilters": f"created_at_i>{cutoff},num_comments>{HN_MIN_COMMENTS - 1}",
+                    "hitsPerPage": 20,
                 },
             )
             hits = (response.json() or {}).get("hits") or []
@@ -206,37 +235,111 @@ def collect_hn_reactions(client: httpx.Client) -> list[dict]:
             continue
         taken = 0
         for hit in hits:
-            text = _clean(hit.get("comment_text") or "", 220)
-            if len(text) < 20:
+            title = _clean(hit.get("title") or "")
+            story_id = str(hit.get("story_id") or hit.get("objectID") or "")
+            # 标题必须真的谈到这个产品，避免搜「豆包」却混进无关帖
+            if not title or not story_id or story_id in seen_stories:
                 continue
-            # 只保留确实谈到这个产品的评论，避免关键词误命中
-            if product.lower() not in text.lower() and not match_products(text):
+            if query.lower() not in (title or "").lower():
                 continue
-            sig = text[:60]
-            if sig in seen_texts:
+            comments = _fetch_hn_comments(client, story_id)
+            if not comments:
                 continue
-            seen_texts.add(sig)
+            seen_stories.add(story_id)
             results.append(
                 {
                     "kind": "网友评价",
                     "product": product,
-                    "title": _clean(hit.get("story_title") or "", 80) or "（讨论帖）",
-                    "text": text,
+                    "title": title,
                     "date": datetime.fromtimestamp(
                         int(hit.get("created_at_i") or 0), tz=timezone.utc
                     ).strftime("%Y-%m-%d"),
-                    "hn_link": f"https://news.ycombinator.com/item?id={hit.get('objectID')}",
+                    "hn_link": f"https://news.ycombinator.com/item?id={story_id}",
+                    "num_comments": int(hit.get("num_comments") or 0),
+                    "comments": comments,
                     "source": "Hacker News",
                 }
             )
             taken += 1
-            if taken >= HN_MAX_COMMENTS:
+            if taken >= HN_MAX_STORIES_PER_PRODUCT:
                 break
     return results
 
 
+def _fetch_hn_comments(client: httpx.Client, story_id: str) -> list[str]:
+    """取一个讨论帖的顶层评论正文，作为「网友评价」。"""
+    try:
+        item = client.get(f"https://hn.algolia.com/api/v1/items/{story_id}").json() or {}
+    except Exception:
+        return []
+    texts: list[str] = []
+    for child in item.get("children") or []:
+        text = _clean(child.get("text") or "", 200)
+        if len(text) >= 20:
+            texts.append(text)
+        if len(texts) >= HN_MAX_COMMENTS:
+            break
+    return texts
+
+
+def collect_v2ex_reactions(client: httpx.Client) -> list[dict]:
+    """V2EX 上的 AI 相关热帖及回复，补充中文社区的声音。"""
+    results: list[dict] = []
+    ai_keywords = (
+        "AI", "GPT", "模型", "DeepSeek", "大模型", "Claude", "豆包", "Qwen",
+        "通义", "文心", "OpenAI", "LLM", "智能体", "Agent",
+    )
+    try:
+        topics = client.get("https://www.v2ex.com/api/topics/hot.json").json()
+    except Exception:
+        return []
+    if not isinstance(topics, list):
+        return []
+    matched = [
+        t for t in topics
+        if any(k.lower() in (t.get("title") or "").lower() for k in ai_keywords)
+    ]
+    for topic in matched[:V2EX_MAX_TOPICS]:
+        tid = topic.get("id")
+        title = _clean(topic.get("title") or "", 100)
+        if not title:
+            continue
+        products = match_products(title)
+        # 只收命中关注产品的帖子；不命中的（如泛谈 GPT/Claude 的闲聊）跳过，
+        # 否则日报里会混进和追踪目标无关的内容，形成含糊的「AI 综合」噪音。
+        if not products:
+            continue
+        replies: list[str] = []
+        if tid:
+            try:
+                raw = client.get(
+                    "https://www.v2ex.com/api/replies/show.json", params={"topic_id": tid}
+                ).json()
+                for r in (raw if isinstance(raw, list) else [])[:V2EX_MAX_REPLIES]:
+                    text = _clean(r.get("content") or "", 120)
+                    if len(text) >= 12:
+                        replies.append(text)
+            except Exception:
+                pass
+        results.append(
+            {
+                "kind": "网友评价",
+                "product": ", ".join(products) or "AI 综合",
+                "title": title,
+                "date": datetime.fromtimestamp(
+                    int(topic.get("created") or 0), tz=timezone.utc
+                ).strftime("%Y-%m-%d"),
+                "hn_link": topic.get("url") or f"https://www.v2ex.com/t/{tid}",
+                "num_comments": len(replies),
+                "comments": replies,
+                "source": "V2EX",
+            }
+        )
+    return results
+
+
 def collect_all() -> dict:
-    """一次采集：产品动态 + 媒体文章 + HN 讨论。"""
+    """一次采集：产品动态 + 媒体文章 + 网友讨论（HN + V2EX）。"""
     with _client() as client:
         news = collect_product_news(client)
         articles = collect_articles(client)
@@ -245,7 +348,7 @@ def collect_all() -> dict:
             body = _fetch_article_body(client, article.get("link", ""))
             if body:
                 article["body"] = body
-        reactions = collect_hn_reactions(client)
+        reactions = collect_hn_reactions(client) + collect_v2ex_reactions(client)
 
     by_product: dict[str, dict[str, list[dict]]] = {}
     for bucket, items in (("动态", news), ("文章", articles), ("讨论", reactions)):
@@ -271,11 +374,11 @@ def _now_text() -> str:
 
 def _build_summary_prompt(result: dict) -> str:
     lines = [
-        "你是 AI 行业分析师。下面是今天从官方动态、科技媒体、Hacker News 讨论中",
-        "采集到的 AI 产品相关内容。请用 4-6 句话写一段中文导读：",
-        "1) 点出今天最值得注意的 1-2 条产品动态；",
-        "2) 归纳网友/媒体的整体评价倾向（看好、质疑、观望分别是什么原因）；",
-        "3) 不要编造没给出的信息。只输出导读正文，不要标题、不要分点。",
+        "你是 AI 行业分析师。下面是今天从官方动态、科技媒体、Hacker News 和 V2EX 讨论中",
+        "采集到的 AI 产品相关内容。请写一段中文导读，要求：",
+        "1) 分成 2-3 个自然段，每段之间空一行；每段聚焦一个角度（如「今日重点」「社区态度」「值得留意」）；",
+        "2) 第一段点出今天最值得注意的 1-2 条动态，后续段落归纳网友/媒体评价倾向（看好、质疑、观望分别是什么原因）；",
+        "3) 用平实的陈述句，别堆形容词，不要编造没给出的信息；只输出导读正文，不要标题、不要小标题编号。",
         "",
     ]
     for product, buckets in result["by_product"].items():
@@ -286,7 +389,8 @@ def _build_summary_prompt(result: dict) -> str:
             snippet = item.get("summary") or item.get("body") or ""
             lines.append(f"- 文章：{item['title']}（{item.get('source','')}）{snippet[:120]}")
         for item in buckets["讨论"][:2]:
-            lines.append(f"- 网友评价（关于「{item['title']}」）：{item.get('text','')[:140]}")
+            comments = "；".join(item.get("comments", [])[:2])
+            lines.append(f"- 网友评价（关于「{item.get('title','')}」）：{comments[:180]}")
     return "\n".join(lines)
 
 
@@ -339,11 +443,16 @@ def render_markdown(result: dict) -> str:
     """完整日报：导读 + 按产品分「动态/文章/网友讨论」+ 来源清单。"""
     by_product = result["by_product"]
     stats = result["stats"]
+    # 表头只写有内容的分类，避免出现「官方动态 0」这种难看的空项
+    parts = []
+    if stats["news"]:
+        parts.append(f"官方动态 {stats['news']}")
+    parts.append(f"媒体文章 {stats['articles']}")
+    parts.append(f"网友讨论 {stats['reactions']}")
     lines: list[str] = [
         "# AI 产品动态 · 文章与评价日报",
         "",
-        f"_{_now_text()} · 官方动态 {stats['news']} · 媒体文章 {stats['articles']}"
-        f" · 网友讨论 {stats['reactions']}_",
+        f"_{_now_text()} · {' · '.join(parts)}_",
         "",
     ]
 
@@ -374,10 +483,16 @@ def render_markdown(result: dict) -> str:
             lines.append("")
 
         if buckets["讨论"]:
-            lines.append("### 网友评价（Hacker News）")
+            lines.append("### 网友评价")
             for item in buckets["讨论"]:
-                lines.append(f"- 关于「{item['title']}」（{item.get('date','')}）[原讨论]({item.get('hn_link','')})")
-                lines.append(f"  > {item.get('text','')}")
+                n = item.get("num_comments", len(item.get("comments", [])))
+                lines.append(
+                    f"- **{item.get('title','')}**（{item.get('source','')} · "
+                    f"{item.get('date','')} · {n} 条讨论）"
+                    f"[查看讨论]({item.get('hn_link','')})"
+                )
+                for comment in item.get("comments", []):
+                    lines.append(f"  > {comment}")
             lines.append("")
 
     lines.append("---")
@@ -392,12 +507,13 @@ def render_markdown(result: dict) -> str:
                 seen_sources.add(entry)
                 lines.append(entry)
         for item in buckets["文章"]:
-            entry = f"- [{item.get('source','')}] {item.get('link','')}"
+            # 用「标题 + 链接」而不是裸 URL：新智元等源的 URL 是长串编码，直接贴很难看
+            entry = f"- {item.get('source','')}｜[{item.get('title','')[:36]}]({item.get('link','')})"
             if entry not in seen_sources:
                 seen_sources.add(entry)
                 lines.append(entry)
         for item in buckets["讨论"]:
-            entry = f"- [Hacker News] {item.get('hn_link','')}"
+            entry = f"- {item.get('source','')}｜[{item.get('title','')[:36]}]({item.get('hn_link','')})"
             if entry not in seen_sources:
                 seen_sources.add(entry)
                 lines.append(entry)
@@ -426,7 +542,8 @@ def render_feishu_summary(result: dict) -> str:
             date = f"{item['date']} " if item.get("date") else ""
             lines.append(f"· 动态：{date}{item['title'][:50]}")
         for item in buckets["讨论"][:1]:
-            lines.append(f"· 网友说：{item.get('text','')[:70]}")
+            first = (item.get("comments") or [""])[0]
+            lines.append(f"· 网友说：{first[:70]}")
         lines.append("")
     lines.append("来源与完整文章见附件。")
     return "\n".join(lines)
