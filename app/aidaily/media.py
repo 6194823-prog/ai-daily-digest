@@ -443,12 +443,14 @@ def render_markdown(result: dict) -> str:
     """完整日报：导读 + 按产品分「动态/文章/网友讨论」+ 来源清单。"""
     by_product = result["by_product"]
     stats = result["stats"]
-    # 表头只写有内容的分类，避免出现「官方动态 0」这种难看的空项
+    # 表头只写有内容的分类，避免出现「官方动态 0」「媒体文章 0」这种难看的空项
     parts = []
     if stats["news"]:
         parts.append(f"官方动态 {stats['news']}")
-    parts.append(f"媒体文章 {stats['articles']}")
-    parts.append(f"网友讨论 {stats['reactions']}")
+    if stats["articles"]:
+        parts.append(f"媒体文章 {stats['articles']}")
+    if stats["reactions"]:
+        parts.append(f"网友讨论 {stats['reactions']}")
     lines: list[str] = [
         "# AI 产品动态 · 文章与评价日报",
         "",
